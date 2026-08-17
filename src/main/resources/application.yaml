@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: investment.api
+  data:
+    mongodb:
+      uri: ${MONGO_URI}
+
+server:
+  port: 8080
+  servlet:
+    context-path: /investment/api/v1
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
