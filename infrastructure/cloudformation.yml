@@ -1,0 +1,167 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Minimal infrastructure for Investment API.
+  Creates ECR always, and optionally EC2, IAM and Security Group.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: investment-api
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+
+  DeployEC2:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Set to true only when you want EC2, IAM and Security Group created.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+
+  CreateEC2Resources: !Equals [!Ref DeployEC2, 'true']
+
+Resources:
+
+  # ---------------------------------------------------------
+  # ECR
+  # ---------------------------------------------------------
+
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ProjectName
+      EmptyOnDelete: true
+
+  # ---------------------------------------------------------
+  # IAM ROLE FOR EC2
+  # ---------------------------------------------------------
+
+  EC2Role:
+    Condition: CreateEC2Resources
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ec2.amazonaws.com
+            Action:
+              - sts:AssumeRole
+
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+
+  # ---------------------------------------------------------
+  # INSTANCE PROFILE
+  # ---------------------------------------------------------
+
+  EC2InstanceProfile:
+    Condition: CreateEC2Resources
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${ProjectName}-instance-profile'
+      Roles:
+        - !Ref EC2Role
+
+  # ---------------------------------------------------------
+  # SECURITY GROUP
+  # ---------------------------------------------------------
+
+  EC2SecurityGroup:
+    Condition: CreateEC2Resources
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP access to Spring Boot
+      SecurityGroupIngress:
+
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+
+      SecurityGroupEgress:
+
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  # ---------------------------------------------------------
+  # EC2
+  # ---------------------------------------------------------
+
+  EC2Instance:
+    Condition: CreateEC2Resources
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SecurityGroupIds:
+        - !GetAtt EC2SecurityGroup.GroupId
+      Tags:
+        - Key: Name
+          Value: !Ref ProjectName
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          # Update packages
+          dnf update -y
+
+          # Install Docker
+          dnf install -y docker
+
+          # Start Docker
+          systemctl enable docker
+          systemctl start docker
+
+          # Login to ECR
+          aws ecr get-login-password --region ${AWS::Region} \
+            | docker login \
+            --username AWS \
+            --password-stdin \
+            ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+
+          # Pull application image
+          docker pull \
+            ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ProjectName}:latest
+
+          # Run application
+          docker run -d \
+            --name ${ProjectName} \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ProjectName}:latest
+
+Outputs:
+
+  ECRRepositoryUri:
+    Description: ECR repository URI
+    Value: !GetAtt ECRRepository.RepositoryUri
+
+  EC2InstanceId:
+    Condition: CreateEC2Resources
+    Description: EC2 instance ID
+    Value: !Ref EC2Instance
+
+  ApplicationURL:
+    Condition: CreateEC2Resources
+    Description: Application URL
+    Value: !Sub 'http://${EC2Instance.PublicIp}:8080'
+
+  PublicIP:
+    Condition: CreateEC2Resources
+    Description: EC2 public IP
+    Value: !GetAtt EC2Instance.PublicIp
